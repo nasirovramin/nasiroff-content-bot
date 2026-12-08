@@ -38,7 +38,7 @@ async function tgSendPhotoFromUrl(token, chatId, photoUrl, caption, replyMarkup,
 
 const ARTICLE_ID = "dord-baxis";
 const ARTICLE_TITLE = "Bir layihəyə dörd fərqli baxış";
-const BUILD_VERSION = "domain-media-telegram-return-v2";
+const BUILD_VERSION = "domain-media-telegram-return-v2-admin-v1";
 const PUBLIC_ORIGIN = "https://blog.raminnasiroff.com";
 const enc = new TextEncoder();
 const timeoutSignal = (ms) => AbortSignal.timeout(ms);
@@ -1567,6 +1567,19 @@ export class CmsStore {
   async fetch(request) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/admin-articles" && request.method === "GET") {
+      const all = [];
+      const original = await this.ctx.storage.get("article");
+      if (original) all.push({id:ARTICLE_ID, title:articleTitleFromHtml(original.html || ""), updatedAt:original.updatedAt || original.createdAt || ""});
+      const records = await this.ctx.storage.list({prefix:"article:",limit:500});
+      for (const [key, article] of records) {
+        if (!article || typeof article.html !== "string") continue;
+        all.push({id:key.slice("article:".length), title:articleTitleFromHtml(article.html),updatedAt:article.updatedAt || article.createdAt || ""});
+      }
+      all.sort((a,b)=>String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      return json(all.slice(0,100));
+    }
+
     if (url.pathname === "/views" && request.method === "POST") {
       const { articleId, ip, exclude } = await request.json();
       const count = await this.ctx.storage.transaction(async storage => {
@@ -1815,6 +1828,61 @@ export class CmsStore {
   }
 }
 
+
+async function adminRequest(request, env, url) {
+  const headers = {
+    "cache-control": "no-store, private",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY"
+  };
+  if (url.origin !== PUBLIC_ORIGIN) return new Response("Not found", {status:404,headers});
+  if (!env.ADMIN_PASSWORD || env.ADMIN_PASSWORD.length < 24) {
+    return new Response("Admin girişini aktivləşdirmək üçün Cloudflare Worker-də ADMIN_PASSWORD adlı minimum 24 simvolluq Secret əlavə edin.", {status:503,headers});
+  }
+  let credentials = "";
+  try {
+    const auth = request.headers.get("Authorization") || "";
+    if (auth.startsWith("Basic ")) credentials = atob(auth.slice(6));
+  } catch {}
+  const expected = "ramin:" + env.ADMIN_PASSWORD;
+  const actualDigest = await crypto.subtle.digest("SHA-256", enc.encode(credentials));
+  const expectedDigest = await crypto.subtle.digest("SHA-256", enc.encode(expected));
+  const a = new Uint8Array(actualDigest), b = new Uint8Array(expectedDigest);
+  let mismatch = 0;
+  for (let i = 0; i < a.length; i++) mismatch |= a[i] ^ b[i];
+  if (mismatch !== 0) {
+    return new Response("Admin giriş tələb olunur.", {status:401,headers:{...headers,"www-authenticate":'Basic realm="Nasiroff Admin", charset="UTF-8"'}});
+  }
+  const editorLink = async (id) => PUBLIC_ORIGIN + "/edit/" + encodeURIComponent(id) + "?u=web-admin&sig=" + await makeEditSig(env,id,"web-admin");
+  if (request.method === "POST" && url.pathname === "/admin/new") {
+    if (request.headers.get("Origin") !== PUBLIC_ORIGIN) return new Response("Forbidden", {status:403,headers});
+    const form = await request.formData();
+    const title = String(form.get("title") || "").trim().slice(0,200);
+    if (!title) return new Response("Başlıq daxil edin.", {status:400,headers});
+    const id = "manual-" + crypto.randomUUID();
+    const now = new Date().toISOString();
+    const slug = await ensureUniqueArticleSlug(env,shortArticleSlug(title),id);
+    const html = "<h1>" + escHtml(title) + "</h1><p class=\"meta\">Ramin Nəsirov · " + formatAzDate(now) + "</p><p class=\"lead\">Məqalənin girişini yazın...</p><p>Mətni buradan başlayın.</p>";
+    const record = {id,slug,html,mediaKeys:[],createdAt:now,updatedAt:now,approvalStatus:"draft",adminDraft:true};
+    const saved = await cmsPutArticle(env,record,id);
+    if (!saved.ok) return new Response("Qaralama saxlanılmadı.", {status:500,headers});
+    const mapped = await cmsPutArticleSlug(env,slug,id);
+    if (!mapped.ok) return new Response("Məqalə ünvanı yaradılmadı.",{status:500,headers});
+    return new Response(null,{status:303,headers:{...headers,location:await editorLink(id)}});
+  }
+  if (request.method !== "GET" || url.pathname !== "/admin") return new Response("Not found",{status:404,headers});
+  const response = await cmsStub(env).fetch("https://cms.internal/admin-articles");
+  if (!response.ok) return new Response("Məqalə siyahısı yüklənmədi.",{status:502,headers});
+  const records = await response.json();
+  const rows = (await Promise.all(records.map(async item => {
+    const href = await editorLink(item.id);
+    return '<li><a href="' + escHtml(href) + '">' + escHtml(item.title) + '</a><small>' + escHtml(item.updatedAt ? String(item.updatedAt).slice(0,10) : "") + '</small></li>';
+  }))).join("");
+  const page = '<!doctype html><html lang="az"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Nasiroff — Məqalələr</title><style>body{font:16px system-ui,sans-serif;color:#171717;background:#fff;margin:0}main{max-width:780px;margin:64px auto;padding:0 24px}h1{font-size:34px;letter-spacing:-.04em}form{display:flex;gap:8px;flex-wrap:wrap;margin:28px 0 48px}input,button{font:inherit;padding:12px;border:1px solid #ccc;border-radius:5px}input{flex:1;min-width:180px}button{background:#171717;color:#fff;cursor:pointer}ul{list-style:none;padding:0}li{display:flex;justify-content:space-between;gap:12px;padding:14px 0;border-bottom:1px solid #eee}a{color:#171717;text-decoration:none}a:hover{text-decoration:underline}small{color:#777;white-space:nowrap}</style></head><body><main><h1>Məqalələr</h1><p>Yeni məqalə və hekayə yaradın və ya mövcud yazını redaktə edin.</p><form action="/admin/new" method="post"><input name="title" placeholder="Yeni məqalənin başlığı" required maxlength="200"><button type="submit">Yeni məqalə</button></form><h2>Mövcud məqalələr</h2><ul>' + (rows || "<li>Hələ məqalə yoxdur.</li>") + '</ul></main></body></html>';
+  return new Response(page,{headers:{...headers,"content-type":"text/html; charset=utf-8","content-security-policy":"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"}});
+}
+
 export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil(sendLinkedInExpiryReminder(env));
@@ -1839,6 +1907,8 @@ export default {
     ) {
       return Response.redirect(PUBLIC_ORIGIN + url.pathname + url.search, 301);
     }
+
+    if (url.pathname === "/admin" || url.pathname === "/admin/new") return adminRequest(request, env, url);
 
     if (url.pathname === "/linkedin/connect") {
       if (!env.LINKEDIN_CLIENT_ID) {
@@ -2120,6 +2190,7 @@ h1{font-size:36px;line-height:1.1;margin:0 0 12px}h2{margin-top:28px;font-size:2
           ...old,
           id: currentArticleId,
           slug,
+          ...(old.adminDraft ? { adminDraft: false } : {}),
           html: body.html,
           mediaKeys: newMediaKeys,
           updatedAt: new Date().toISOString()
@@ -2128,6 +2199,7 @@ h1{font-size:36px;line-height:1.1;margin:0 0 12px}h2{margin-top:28px;font-size:2
         const saved = await cmsPutArticle(env, record, currentArticleId);
         if (!saved.ok) return json({ ok: false, error: "save_failed" }, 500);
         await cmsPutArticleSlug(env, slug, currentArticleId);
+        if (old.adminDraft) await cmsPutLatestArticleId(env,currentArticleId);
 
         // Köhnə media faylları Save zamanı dərhal silinmir.
         // Bu, Edit -> Save -> təsdiq axınında şəkil linkinin qırılmasının qarşısını alır.
@@ -2912,6 +2984,10 @@ markSaved();
         let savedArticle = await cmsGetArticle(env, currentArticleId);
         if (!savedArticle && currentArticleId !== ARTICLE_ID) {
           return new Response("Məqalə tapılmadı.", { status: 404 });
+        }
+
+        if (savedArticle?.adminDraft && !(url.searchParams.has("preview") && await validEditSig(env,currentArticleId,url.searchParams.get("u"),url.searchParams.get("sig")))) {
+          return new Response("Məqalə tapılmadı.",{status:404,headers:{"cache-control":"no-store"}});
         }
 
         // Köhnə uzun linkli məqalələrə də avtomatik qısa slug ver.
